@@ -77,6 +77,7 @@
     font-weight: 600;
   }
   .row span:first-child { color: #94a3b8; }
+  .row span:last-child { text-align: right; }
   label.option {
     display: flex;
     align-items: center;
@@ -247,12 +248,13 @@
 
   <div class="row"><span>Start</span><span id="startDisplay">–</span></div>
   <div class="row"><span>Arbeitszeit</span><span id="worked">0:00:00</span></div>
+  <div class="row" id="bdRow" style="display:none;"><span>Bereitschaftsdienst</span><span id="bdInfo">–</span></div>
   <div class="row" id="deductionRow" style="display:none;">
     <span>Pausenabzug</span>
     <span class="deduction" id="deduction">– 0,00 €</span>
   </div>
   <div class="row" id="surchargeNowRow" style="display:none;">
-    <span>Aktueller Zuschlag</span>
+    <span id="surchargeNowLabel">Aktueller Zuschlag</span>
     <span id="surchargeNow">–</span>
   </div>
   <div class="row" id="surchargeSumRow" style="display:none;">
@@ -294,8 +296,14 @@
 
   <label class="option">
     <input type="checkbox" id="surchargeOption" checked>
-    Zuschläge berücksichtigen (Nacht 15 %, Sa 10 %, So 25 %)
+    Zuschläge berücksichtigen (Nacht 15 %, Sa 10 %, So 25 %, Feiertag 35 %)
   </label>
+
+  <label class="option">
+    <input type="checkbox" id="onCallOption">
+    Mit Bereitschaftsdienst (ab 15:45 oder 20:00, je nach Dienstbeginn)
+  </label>
+
 
   <label class="option">
     <input type="checkbox" id="moneyOption">
@@ -331,8 +339,21 @@
   const ZUSCHLAG_NACHT = 15;    // % zwischen NACHT_AB und NACHT_BIS Uhr
   const ZUSCHLAG_SAMSTAG = 10;  // %
   const ZUSCHLAG_SONNTAG = 25;  // %
+  const ZUSCHLAG_FEIERTAG = 35; // %
   const NACHT_AB = 20;          // Uhr
   const NACHT_BIS = 6;          // Uhr
+
+  // Bereitschaftsdienst: Der normale Dienst (8 h + 30 min Pause) geht voraus.
+  // Beginn des Bereitschaftsdienstes richtet sich nach dem Dienstbeginn (± Toleranz):
+  const BD_MUSTER = [
+    { zentrum: 7 * 60 + 15,  bdStunde: 15, bdMinute: 45 },  // Dienstbeginn ca. 07:15 -> Bereitschaft ab 15:45
+    { zentrum: 11 * 60 + 30, bdStunde: 20, bdMinute: 0 }    // Dienstbeginn ca. 11:30 -> Bereitschaft ab 20:00
+  ];
+  const BD_TOLERANZ_MIN = 30;       // Minuten vor/nach dem Musterzeitpunkt
+  const BD_FAKTOR = 0.8;            // Bereitschaftsdienst = 80 % des normalen Entgelts
+  const BD_ZUSCHLAG_NACHT = 25;     // % zwischen 22-24 Uhr und 04-06 Uhr
+  const BD_ZUSCHLAG_NACHT_TIEF = 40;// % zwischen 00-04 Uhr
+  const BD_ZUSCHLAG_SONNTAG = 50;   // % an Sonn- und Feiertagen (addiert sich mit Nachtzuschlag)
 
   const STORAGE_KEY = 'verdienstTracker';
 
@@ -395,6 +416,10 @@
   const elSurchargeSumRow = document.getElementById('surchargeSumRow');
   const elSurchargeSum = document.getElementById('surchargeSum');
   const moneyOption = document.getElementById('moneyOption');
+  const onCallOption = document.getElementById('onCallOption');
+  const elBdRow = document.getElementById('bdRow');
+  const elBdInfo = document.getElementById('bdInfo');
+  const elSurchargeNowLabel = document.getElementById('surchargeNowLabel');
   const elMoney = document.getElementById('money');
   const startBtn = document.getElementById('startBtn');
   const savedHint = document.getElementById('savedHint');
@@ -415,6 +440,7 @@
     breakOption: false,
     surchargeOption: true,
     moneyVisual: false,
+    onCall: false,
     demoMode: false
   };
 
@@ -523,6 +549,7 @@
     state.demoMode = demoMode.checked;
     state.surchargeOption = surchargeOption.checked;
     state.moneyVisual = moneyOption.checked;
+    state.onCall = onCallOption.checked;
     updateRatePreview();
     saveState();
     update();
@@ -534,6 +561,7 @@
   demoMode.addEventListener('change', onSettingsChange);
   surchargeOption.addEventListener('change', onSettingsChange);
   moneyOption.addEventListener('change', onSettingsChange);
+  onCallOption.addEventListener('change', onSettingsChange);
 
   function applyManualStartTime() {
     if (!startTimeInput.value) return;
@@ -600,6 +628,71 @@
     }
   });
 
+  // ==== FEIERTAGE (Brandenburg) ====
+  function ostersonntag(y) {
+    const a = y % 19, b = Math.floor(y / 100), c = y % 100;
+    const d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25);
+    const g = Math.floor((b - f + 1) / 3);
+    const h = (19 * a + b - d - g + 15) % 30;
+    const i = Math.floor(c / 4), k = c % 4;
+    const l = (32 + 2 * e + 2 * i - h - k) % 7;
+    const m = Math.floor((a + 11 * h + 22 * l) / 451);
+    const monat = Math.floor((h + l - 7 * m + 114) / 31);
+    const tag = ((h + l - 7 * m + 114) % 31) + 1;
+    return new Date(y, monat - 1, tag);
+  }
+  function tageNach(datum, n) {
+    const x = new Date(datum);
+    x.setDate(x.getDate() + n);
+    return x;
+  }
+  const feiertagCache = {};
+  function feiertagSet(jahr) {
+    if (feiertagCache[jahr]) return feiertagCache[jahr];
+    const set = new Set();
+    const add = (dt) => set.add((dt.getMonth() + 1) + '-' + dt.getDate());
+    const ostern = ostersonntag(jahr);
+    add(new Date(jahr, 0, 1));      // Neujahr
+    add(tageNach(ostern, -2));      // Karfreitag
+    add(ostern);                    // Ostersonntag (in Brandenburg gesetzlicher Feiertag)
+    add(tageNach(ostern, 1));       // Ostermontag
+    add(new Date(jahr, 4, 1));      // Tag der Arbeit
+    add(tageNach(ostern, 39));      // Christi Himmelfahrt
+    add(tageNach(ostern, 49));      // Pfingstsonntag (in Brandenburg gesetzlicher Feiertag)
+    add(tageNach(ostern, 50));      // Pfingstmontag
+    add(new Date(jahr, 9, 3));      // Tag der Deutschen Einheit
+    add(new Date(jahr, 9, 31));     // Reformationstag (Brandenburg)
+    add(new Date(jahr, 11, 25));    // 1. Weihnachtstag
+    add(new Date(jahr, 11, 26));    // 2. Weihnachtstag
+    feiertagCache[jahr] = set;
+    return set;
+  }
+  function istFeiertag(ts) {
+    const d = new Date(ts);
+    return feiertagSet(d.getFullYear()).has((d.getMonth() + 1) + '-' + d.getDate());
+  }
+  // '' = normaler Werktag/Samstag, sonst 'Sonntag' oder 'Feiertag'
+  function sonnOderFeiertag(ts) {
+    if (new Date(ts).getDay() === 0) return 'Sonntag';
+    return istFeiertag(ts) ? 'Feiertag' : '';
+  }
+
+  // ==== BEREITSCHAFTSDIENST ====
+  // Beginn des Bereitschaftsdienstes (ms) oder null, wenn deaktiviert / Dienstbeginn passt zu keinem Muster
+  function bereitschaftStart(startTs) {
+    if (!state.onCall || !startTs) return null;
+    const d = new Date(startTs);
+    const minuten = d.getHours() * 60 + d.getMinutes();
+    for (const m of BD_MUSTER) {
+      if (Math.abs(minuten - m.zentrum) <= BD_TOLERANZ_MIN) {
+        const bd = new Date(startTs);
+        bd.setHours(m.bdStunde, m.bdMinute, 0, 0);
+        return bd.getTime();
+      }
+    }
+    return null;
+  }
+
   // ==== ZUSCHLÄGE ====
   function zuschlagAt(ts) {
     const d = new Date(ts);
@@ -609,14 +702,34 @@
     if (h >= NACHT_AB || h < NACHT_BIS) { pct = ZUSCHLAG_NACHT; grund = 'Nacht'; }
     if (tag === 6 && ZUSCHLAG_SAMSTAG > pct) { pct = ZUSCHLAG_SAMSTAG; grund = 'Samstag'; }
     if (tag === 0 && ZUSCHLAG_SONNTAG > pct) { pct = ZUSCHLAG_SONNTAG; grund = 'Sonntag'; }
+    if (istFeiertag(ts) && ZUSCHLAG_FEIERTAG > pct) { pct = ZUSCHLAG_FEIERTAG; grund = 'Feiertag'; }
     return { pct, grund };
   }
 
-  // Nächster Zeitpunkt, an dem sich der Zuschlag ändern kann (0:00, 6:00, 20:00)
-  function naechsteGrenze(ts) {
+  // Bezahlung zu einem Zeitpunkt: basis = Anteil am Grundlohn (1 bzw. 0,8), pct = Zuschlag in % davon
+  function segmentFaktoren(ts, bdStartTs) {
+    if (bdStartTs !== null && ts >= bdStartTs) {
+      let pct = 0;
+      const gruende = [];
+      if (state.surchargeOption) {
+        const h = new Date(ts).getHours();
+        if (h < 4) { pct += BD_ZUSCHLAG_NACHT_TIEF; gruende.push('Nacht'); }
+        else if (h < 6 || h >= 22) { pct += BD_ZUSCHLAG_NACHT; gruende.push('Nacht'); }
+        const sf = sonnOderFeiertag(ts);
+        if (sf) { pct += BD_ZUSCHLAG_SONNTAG; gruende.push(sf); }
+      }
+      return { basis: BD_FAKTOR, pct, grund: gruende.join('+'), bd: true };
+    }
+    let pct = 0, grund = '';
+    if (state.surchargeOption) { const z = zuschlagAt(ts); pct = z.pct; grund = z.grund; }
+    return { basis: 1, pct, grund, bd: false };
+  }
+
+  // Nächster Zeitpunkt, an dem sich die Bezahlung ändern kann (0, 4, 6, 20, 22 Uhr, Beginn Bereitschaft)
+  function naechsteGrenze(ts, extraTs) {
     const d = new Date(ts);
     const kandidaten = [];
-    [NACHT_BIS, NACHT_AB].forEach(h => {
+    [4, NACHT_BIS, NACHT_AB, 22].forEach(h => {
       const c = new Date(d);
       c.setHours(h, 0, 0, 0);
       if (c.getTime() > ts) kandidaten.push(c.getTime());
@@ -625,21 +738,32 @@
     morgen.setDate(morgen.getDate() + 1);
     morgen.setHours(0, 0, 0, 0);
     kandidaten.push(morgen.getTime());
+    if (extraTs !== null && extraTs > ts) kandidaten.push(extraTs);
     return Math.min(...kandidaten);
   }
 
-  // Summe aller Zuschläge im Zeitraum (jede Sekunde zählt mit ihrem eigenen Zuschlag)
-  function berechneZuschlag(startTs, endTs, sekundenlohn) {
+  // Verdienst im Zeitraum, jede Sekunde mit ihrem eigenen Satz: { basis, zuschlag }
+  function berechneVerdienst(startTs, endTs, sekundenlohn, bdStartTs) {
     let t = startTs;
-    let summe = 0;
+    let basis = 0, zuschlag = 0;
     while (t < endTs) {
-      const segEnd = Math.min(naechsteGrenze(t), endTs);
-      const { pct } = zuschlagAt(t);
-      summe += ((segEnd - t) / 1000) * sekundenlohn * pct / 100;
+      const segEnd = Math.min(naechsteGrenze(t, bdStartTs), endTs);
+      const f = segmentFaktoren(t, bdStartTs);
+      const betrag = ((segEnd - t) / 1000) * sekundenlohn * f.basis;
+      basis += betrag;
+      zuschlag += betrag * f.pct / 100;
       t = segEnd;
     }
-    return summe;
+    return { basis, zuschlag };
   }
+
+  function showBereitschaft(bdStartTs, endTs) {
+    if (!state.onCall) { elBdRow.style.display = 'none'; return; }
+    elBdRow.style.display = 'flex';
+    if (bdStartTs === null) { elBdInfo.textContent = 'Startzeit passt nicht'; return; }
+    elBdInfo.textContent = 'ab ' + timeStringFromTimestamp(bdStartTs) + (endTs >= bdStartTs ? ' · aktiv' : '');
+  }
+  function hideBd() { elBdRow.style.display = 'none'; }
 
   function hideSurcharge() {
     elSurchargeNowRow.style.display = 'none';
@@ -803,6 +927,8 @@
       elDeductionRow.style.display = 'none';
       elStatus.textContent = 'Nicht gestartet.';
       hideSurcharge();
+      hideBd();
+      updateRatePreview(); // Stundenlohn-Anzeige zurück auf den Grundlohn
       renderMoney(0);
       return;
     }
@@ -829,17 +955,39 @@
       elDeductionRow.style.display = 'none';
       elStatus.textContent = 'Arbeitstag hat noch nicht begonnen.';
       hideSurcharge();
+      hideBd();
+      updateRatePreview(); // Stundenlohn-Anzeige zurück auf den Grundlohn
       renderMoney(0);
       return;
     }
 
-    const gearbeiteteStunden = virtuelleSekunden / 3600;
     const endTs = state.startTimestamp + virtuelleSekunden * 1000;
-    let zuschlagGeld = 0;
+    const bdStartTs = bereitschaftStart(state.startTimestamp);
+
+    // Pausenregeln gelten nur für den normalen Dienst, nicht im Bereitschaftsdienst
+    let arbeitsSekunden = virtuelleSekunden;
+    if (bdStartTs !== null) {
+      arbeitsSekunden = Math.min(virtuelleSekunden, Math.max(0, (bdStartTs - state.startTimestamp) / 1000));
+    }
+    const gearbeiteteStunden = arbeitsSekunden / 3600;
+
+    const calc = berechneVerdienst(state.startTimestamp, endTs, sekundenlohn, bdStartTs);
+    const zuschlagGeld = calc.zuschlag;
+
+    // Aktueller Stundenlohn inkl. Bereitschaftsfaktor und Zuschlag zum jetzigen Zeitpunkt
+    const jetzt = segmentFaktoren(endTs, bdStartTs);
+    if (sekundenlohn > 0) {
+      const stundeJetzt = sekundenlohn * 3600 * jetzt.basis * (1 + jetzt.pct / 100);
+      const hinweise = [];
+      if (jetzt.bd) hinweise.push('Bereitschaft');
+      if (jetzt.pct > 0) hinweise.push('+' + jetzt.pct + ' % ' + jetzt.grund);
+      elRate.textContent = formatMoney(stundeJetzt) + ' €/Std.' + (hinweise.length ? ' · ' + hinweise.join(', ') : '');
+    }
+
     if (state.surchargeOption) {
-      zuschlagGeld = berechneZuschlag(state.startTimestamp, endTs, sekundenlohn);
-      const aktuell = zuschlagAt(endTs);
+      const aktuell = jetzt;
       elSurchargeNowRow.style.display = 'flex';
+      elSurchargeNowLabel.textContent = aktuell.bd ? 'Zuschlag (Bereitschaft)' : 'Aktueller Zuschlag';
       elSurchargeNow.textContent = aktuell.pct > 0 ? aktuell.pct + ' % (' + aktuell.grund + ')' : 'kein Zuschlag';
       if (zuschlagGeld > 0) {
         elSurchargeSumRow.style.display = 'flex';
@@ -850,7 +998,8 @@
     } else {
       hideSurcharge();
     }
-    const brutto = virtuelleSekunden * sekundenlohn + zuschlagGeld;
+    showBereitschaft(bdStartTs, endTs);
+    const brutto = calc.basis + calc.zuschlag;
 
     let abzugGeld = 0;
     if (state.breakOption) {
@@ -880,6 +1029,7 @@
   demoMode.checked = !!state.demoMode;
   surchargeOption.checked = state.surchargeOption !== false;
   moneyOption.checked = !!state.moneyVisual;
+  onCallOption.checked = !!state.onCall;
   if (state.startTimestamp) {
     startTimeInput.value = timeStringFromTimestamp(state.startTimestamp);
     startDaySelect.value = state.startIsPreviousDay ? '-1' : '0';

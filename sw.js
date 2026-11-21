@@ -1,5 +1,6 @@
-const CACHE_NAME = 'verdienst-heute-v7';
+const CACHE_NAME = 'verdienst-heute-v11';
 const ASSETS = [
+  './',
   './index.html',
   './manifest.json',
   './icon-192.png',
@@ -8,8 +9,16 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', (event) => {
+  // cache: 'reload' umgeht den HTTP-Cache des Browsers/GitHub Pages,
+  // damit wirklich die neuesten Dateien gespeichert werden
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS))
+    caches.open(CACHE_NAME).then((cache) =>
+      Promise.all(ASSETS.map((url) =>
+        fetch(new Request(url, { cache: 'reload' })).then((res) => {
+          if (res.ok) return cache.put(url, res);
+        }).catch(() => {})
+      ))
+    )
   );
   self.skipWaiting();
 });
@@ -23,17 +32,19 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
+// Network-first: Online wird immer die neueste Version geladen,
+// der Cache dient nur als Offline-Fallback.
 self.addEventListener('fetch', (event) => {
+  if (event.request.method !== 'GET') return;
   event.respondWith(
-    caches.match(event.request).then((cached) => {
-      return cached || fetch(event.request).then((response) => {
-        // Nur GET-Requests im selben Ursprung cachen
-        if (event.request.method === 'GET' && response.ok) {
+    fetch(event.request, { cache: 'no-cache' })
+      .then((response) => {
+        if (response && response.ok) {
           const copy = response.clone();
           caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
         }
         return response;
-      }).catch(() => cached);
-    })
+      })
+      .catch(() => caches.match(event.request).then((cached) => cached || caches.match('./index.html')))
   );
 });
