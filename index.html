@@ -296,7 +296,7 @@
 
   <label class="option">
     <input type="checkbox" id="surchargeOption" checked>
-    Zuschläge berücksichtigen (Nacht 15 %, Sa 10 %, So 25 %, Feiertag 35 %)
+    Zuschläge berücksichtigen (Nacht 20 %, Sa 10 %, So 25 %, Feiertag 35 %)
   </label>
 
   <label class="option">
@@ -336,7 +336,7 @@
   const PAUSE_2_STUNDEN = 0.25;
 
   // Zuschläge (es gilt immer nur der jeweils höchste, keine Addition)
-  const ZUSCHLAG_NACHT = 15;    // % zwischen NACHT_AB und NACHT_BIS Uhr
+  const ZUSCHLAG_NACHT = 20;    // % zwischen NACHT_AB und NACHT_BIS Uhr
   const ZUSCHLAG_SAMSTAG = 10;  // %
   const ZUSCHLAG_SONNTAG = 25;  // %
   const ZUSCHLAG_FEIERTAG = 35; // %
@@ -353,7 +353,8 @@
   const BD_FAKTOR = 0.8;            // Bereitschaftsdienst = 80 % des normalen Entgelts
   const BD_ZUSCHLAG_NACHT = 25;     // % zwischen 22-24 Uhr und 04-06 Uhr
   const BD_ZUSCHLAG_NACHT_TIEF = 40;// % zwischen 00-04 Uhr
-  const BD_ZUSCHLAG_SONNTAG = 50;   // % an Sonn- und Feiertagen (addiert sich mit Nachtzuschlag)
+  const BD_ZUSCHLAG_SONNTAG = 50;   // % an Sonntagen (addiert sich mit Nachtzuschlag)
+  const BD_ZUSCHLAG_FEIERTAG = 100; // % an Feiertagen (addiert sich mit Nachtzuschlag, ersetzt den Sonntagszuschlag)
 
   const STORAGE_KEY = 'verdienstTracker';
 
@@ -673,8 +674,8 @@
   }
   // '' = normaler Werktag/Samstag, sonst 'Sonntag' oder 'Feiertag'
   function sonnOderFeiertag(ts) {
-    if (new Date(ts).getDay() === 0) return 'Sonntag';
-    return istFeiertag(ts) ? 'Feiertag' : '';
+    if (istFeiertag(ts)) return 'Feiertag';
+    return new Date(ts).getDay() === 0 ? 'Sonntag' : '';
   }
 
   // ==== BEREITSCHAFTSDIENST ====
@@ -716,7 +717,7 @@
         if (h < 4) { pct += BD_ZUSCHLAG_NACHT_TIEF; gruende.push('Nacht'); }
         else if (h < 6 || h >= 22) { pct += BD_ZUSCHLAG_NACHT; gruende.push('Nacht'); }
         const sf = sonnOderFeiertag(ts);
-        if (sf) { pct += BD_ZUSCHLAG_SONNTAG; gruende.push(sf); }
+        if (sf) { pct += (sf === 'Feiertag' ? BD_ZUSCHLAG_FEIERTAG : BD_ZUSCHLAG_SONNTAG); gruende.push(sf); }
       }
       return { basis: BD_FAKTOR, pct, grund: gruende.join('+'), bd: true };
     }

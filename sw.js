@@ -1,4 +1,4 @@
-const CACHE_NAME = 'verdienst-heute-v11';
+const CACHE_NAME = 'verdienst-heute-v12';
 const ASSETS = [
   './',
   './index.html',
